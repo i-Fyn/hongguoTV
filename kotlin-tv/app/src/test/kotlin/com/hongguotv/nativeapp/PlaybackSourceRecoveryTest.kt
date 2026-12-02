@@ -39,6 +39,10 @@ class PlaybackSourceRecoveryTest {
             val request = chain.request()
             val response = Response.Builder().request(request).protocol(Protocol.HTTP_1_1).message("fixture")
             when (request.url.encodedPath) {
+                "/novel/player/video_model/v1/" -> {
+                    // 单集 v5 主路径固定空响应，回退到下面的多集模型。
+                    response.code(200).body("".toResponseBody()).build()
+                }
                 "/novel/player/multi_video_model/player/v1" -> {
                     requests += "primary"
                     val model = if (primaryEmpty) "" else
@@ -78,8 +82,8 @@ class PlaybackSourceRecoveryTest {
             primaryEmpty = true
         }
 
-        // 签名 video_tab 空响应后还会再发一次无签名 video_tab，故空备份通常是两次。
-        fun assertWarmRecoveryRequests(backupCount: Int = 2) {
+        // 每个 video_tab 域名先签名后无签名各一次，b/hl/lf 三个域名共六次空备份。
+        fun assertWarmRecoveryRequests(backupCount: Int = 6) {
             assertEquals("primary", requests.first())
             assertEquals(List(backupCount) { "backup" } + "cdn", requests.drop(1).sorted())
         }
@@ -97,7 +101,7 @@ class PlaybackSourceRecoveryTest {
         fixture.requests.clear()
         val error = assertThrows(EmptyPlaybackResponseException::class.java) { fixture.open(repo = playerRepository) }
         assertTrue(error.allPlaybackModelsEmpty)
-        assertEquals(listOf("primary", "backup", "backup"), fixture.requests)
+        assertEquals(listOf("primary") + List(6) { "backup" }, fixture.requests)
     }
 
     @Test
@@ -129,7 +133,7 @@ class PlaybackSourceRecoveryTest {
         assertThrows(EmptyPlaybackResponseException::class.java) { fixture.open(speculative = true) }
         assertThrows(EmptyPlaybackResponseException::class.java) { fixture.open(quality = 480) }
         assertEquals(
-            listOf("primary", "backup", "backup", "primary", "primary", "backup", "backup"),
+            listOf("primary") + List(6) { "backup" } + listOf("primary", "primary") + List(6) { "backup" },
             fixture.requests,
         )
     }
@@ -144,7 +148,7 @@ class PlaybackSourceRecoveryTest {
 
         fixture.requests.clear()
         assertThrows(EmptyPlaybackResponseException::class.java) { fixture.open() }
-        assertEquals(listOf("primary", "backup", "backup"), fixture.requests)
+        assertEquals(listOf("primary") + List(6) { "backup" }, fixture.requests)
     }
 
     @Test
@@ -163,6 +167,6 @@ class PlaybackSourceRecoveryTest {
         fixture.backupStatus = 200
         fixture.requests.clear()
         assertThrows(EmptyPlaybackResponseException::class.java) { fixture.open() }
-        assertEquals(listOf("primary", "backup", "backup"), fixture.requests)
+        assertEquals(listOf("primary") + List(6) { "backup" }, fixture.requests)
     }
 }

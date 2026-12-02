@@ -131,8 +131,45 @@ class PlaybackDeviceSession(
                 throw PlaybackDeviceRegistrationException(error)
             }
         if (!validDevice(device)) throw PlaybackDeviceRegistrationException()
+        // 官方注册后必做一次匿名设备激活；未激活的设备会被判为低质量设备，
+        // 播放接口一律回 HTTP 200 + 0 字节正文（与签名是否正确无关）。
+        if (device.egdi.isNotBlank()) activate(http, device)
         if (Thread.currentThread().isInterrupted) throw InterruptedIOException("播放请求已取消")
         return device
+    }
+
+    /** 尽力而为的激活旁路：短超时、失败不阻断取流。 */
+    private fun activate(http: OkHttpClient, device: DeviceRegister.Registered) {
+        runCatching {
+            RequestScope.withDeadline(
+                System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(3)
+            ) {
+                val query = Signer.encode(
+                    linkedMapOf(
+                        "aid" to "8662",
+                        "app_name" to "novelread",
+                        "channel" to "update_64",
+                        "device_id" to device.deviceId,
+                        "iid" to device.installId,
+                        "device_platform" to "android",
+                        "os" to "android",
+                        "version_code" to "73932",
+                        "version_name" to "7.3.9.32",
+                        "_rticket" to System.currentTimeMillis().toString(),
+                    )
+                )
+                val request = Request.Builder()
+                    .url("https://log5-applog-lf.fqnovel.com/service/2/app_alert_check/?$query")
+                    .header("User-Agent", REGISTER_UA)
+                    .header("Accept", "application/json")
+                    .get()
+                    .build()
+                val transport = http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
+                RequestScope.execute(transport.newCall(request)) { response ->
+                    response.body?.string()
+                }
+            }
+        }
     }
 
     private fun validDevice(device: DeviceRegister.Registered) =

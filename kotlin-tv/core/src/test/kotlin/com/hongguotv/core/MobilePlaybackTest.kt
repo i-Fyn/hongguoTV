@@ -155,9 +155,13 @@ class MobilePlaybackTest {
             assertEquals(requests[1].url.queryParameter(parameter), requests[2].url.queryParameter(parameter))
         }
         val recovery = requests[2]
-        for (parameter in listOf("version_name", "version_code", "channel", "device_type", "os_version")) {
-            assertEquals(requests[1].url.queryParameter(parameter), recovery.url.queryParameter(parameter))
-        }
+        // video_tab 使用官方 7.3.9.32 画像，不能沿用单集 v5 的 74332 画像。
+        assertEquals("7.3.9.32", recovery.url.queryParameter("version_name"))
+        assertEquals("73932", recovery.url.queryParameter("version_code"))
+        assertEquals("25053RT47C", recovery.url.queryParameter("device_type"))
+        assertEquals("36", recovery.url.queryParameter("os_api"))
+        assertEquals("16", recovery.url.queryParameter("os_version"))
+        assertEquals(VendorConstants.VIDEO_UA, recovery.header("User-Agent"))
         // The previous fallback passed all response fixtures while still emitting v3 signatures.
         val ts = recovery.header("x-khronos")!!.toInt()
         val medusa = decode64(recovery.header("x-medusa")!!)
@@ -170,7 +174,7 @@ class MobilePlaybackTest {
     }
 
     @Test fun videoTabSignsTheFinalEpisodeQueryWithEmptyBytesAndHonorsCancellation() {
-        val request = MobilePlayback.videoTabRequest("123", device, "example.test", 1000,
+        val request = MobilePlayback.videoTabRequest("123", device, "example.test", 1000, signing =
             MobilePlaybackSigner { url, bytes, identity ->
                 assertTrue(bytes.isEmpty())
                 assertEquals(device, identity)
@@ -208,8 +212,12 @@ class MobilePlaybackTest {
         assertEquals("stage=single-v5", primary.suppressed.filterIsInstance<EmptyPlaybackResponseException>().single().detail)
         val tab = error.suppressed.filterIsInstance<PlaybackDiagnosticException>().single()
         assertTrue(tab.detail.startsWith("video-tab-empty ") && tab.detail.contains("200/0B"))
-        // 单集 v5 与多集模型都空后，签名 GET 空响应，再用同一身份发一次无签名 GET 才放弃。
-        assertEquals(listOf("POST", "POST", "GET", "GET"), requests.map { it.method })
+        // 单集 v5 与多集模型都空后，video_tab 依次对 b/hl/lf 做签名 + 无签名 GET 才放弃。
+        assertEquals(List(2) { "POST" } + List(6) { "GET" }, requests.map { it.method })
+        assertEquals(
+            listOf("b", "b", "hl", "hl", "lf", "lf"),
+            requests.drop(2).map { PlayRetryPlan.tag(it.url.host) },
+        )
         assertNotNull(requests[2].header("x-medusa"))
         assertNull(requests[3].header("x-medusa"))
         assertNull(requests[3].header("x-khronos"))
@@ -265,7 +273,7 @@ class MobilePlaybackTest {
         }
         assertEquals("stage=mobile-model", error.detail)
         assertFalse(error.allPlaybackModelsEmpty)
-        assertEquals(listOf("POST", "POST", "GET"), requests.map { it.method })
+        assertEquals(List(2) { "POST" } + List(3) { "GET" }, requests.map { it.method })
     }
 
     @Test fun bytevc2OnlyTabModelUsesAlternateMobileHostWithTheSameIdentity() {

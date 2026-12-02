@@ -59,14 +59,32 @@ internal object MobilePlayback {
             (device["klink_egdi"]?.takeIf { it.isNotBlank() }?.let { mapOf("klink_egdi" to it) }
                 ?: emptyMap())
 
+    /** video_tab 的独立画像：官方目录/播放回退用 7.3.9.32 + 25053RT47C，不能沿用 v5 的 74332 画像。 */
+    private fun videoTabQuery(device: Map<String, String>): Map<String, String> =
+        linkedMapOf(
+            "ac" to "wifi", "aid" to "8662", "app_name" to "novelread",
+            "channel" to "update_64", "compliance_status" to "0",
+            "device_brand" to "Redmi", "device_platform" to "android", "device_type" to "25053RT47C",
+            "dpi" to "520", "dragon_device_type" to "phone", "host_abi" to "arm64-v8a",
+            "is_android_pad_screen" to "0", "language" to "zh",
+            "manifest_version_code" to "73932", "need_personal_recommend" to "1",
+            "os" to "android", "os_api" to "36", "os_version" to "16",
+            "player_so_load" to "1", "pv_player" to "73932",
+            "resolution" to "1280*2772", "rom_version" to "V417IR+release-keys",
+            "ssmix" to "a", "update_version_code" to "73932",
+            "version_code" to "73932", "version_name" to "7.3.9.32",
+            "iid" to device.getValue("iid"), "device_id" to device.getValue("device_id"),
+        ) + (device["cdid"]?.takeIf { it.isNotBlank() }?.let { mapOf("cdid" to it) } ?: emptyMap()) +
+            (device["klink_egdi"]?.takeIf { it.isNotBlank() }?.let { mapOf("klink_egdi" to it) } ?: emptyMap())
+
     /** The player GET also requires v5, including MD5(empty) rather than a zero body digest.
      * Wire profile verified against hongguo-drama 92df757 and hongguo-tv 9e7386f.
      */
     fun videoTabRequest(id: String, device: Map<String, String>, host: String, now: Long,
-                        signing: MobilePlaybackSigner = signer): Request.Builder {
+                        cookie: String = "", signing: MobilePlaybackSigner = signer): Request.Builder {
         require(id.matches(Regex("[0-9]{1,30}")))
         RequestScope.ensureActive()
-        val values = query(device, signing.currentAppProtocol) + linkedMapOf(
+        val values = videoTabQuery(device) + linkedMapOf(
             "video_id" to id, "video_id_type" to "0", "device_level" to "1",
             "need_all_video_definition" to "1", "need_mp4_align" to "0", "use_os_player" to "0",
             "video_platform" to "1024", "source" to "0", "from_video_id" to "", "_rticket" to now.toString(),
@@ -76,9 +94,10 @@ internal object MobilePlayback {
         val signed = signing.sign(url.toString(), ByteArray(0), device)
         RequestScope.ensureActive()
         return Request.Builder().url(signed.url).get()
-            .header("User-Agent", VendorConstants.SINGLE_UA)
+            .header("User-Agent", VendorConstants.VIDEO_UA)
             .header("Accept", "application/json; charset=utf-8")
             .header("Accept-Language", "zh-CN,zh;q=0.9")
+            .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
             .apply {
                 signed.headers.forEach { (k, v) -> header(k, v) }
                 // Empty bytes are signing input only: the GET has no body or POST headers.
@@ -96,7 +115,7 @@ internal object MobilePlayback {
                                 cookie: String): Request.Builder {
         require(id.matches(Regex("[0-9]{1,30}")))
         RequestScope.ensureActive()
-        val values = device + linkedMapOf(
+        val values = videoTabQuery(device) + linkedMapOf(
             "video_id" to id, "video_id_type" to "0", "device_level" to "1",
             "need_all_video_definition" to "1", "need_mp4_align" to "0", "use_os_player" to "0",
             "video_platform" to "1024", "source" to "0", "from_video_id" to "",
@@ -106,7 +125,9 @@ internal object MobilePlayback {
             .toHttpUrl().newBuilder().apply { values.forEach { (k, v) -> addQueryParameter(k, v) } }.build()
         return Request.Builder().url(url).get()
             .header("User-Agent", "com.phoenix.read/71532 (Linux; U; Android 9; SM-N9860; Build/PQ3A.190705.10241111;tt-ok/3.12.13.20)")
-            .header("Accept", "application/json; charset=utf-8")
+            .header("Accept", "application/json; charset=utf-8,application/x-protobuf")
+            .header("Sdk-Version", "2")
+            .header("X-XS-From-Web", "0")
             .apply { if (cookie.isNotBlank()) header("Cookie", cookie) }
     }
 

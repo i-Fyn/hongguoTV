@@ -969,9 +969,9 @@ constructor(
             return JSONObject().put("video_model", model)
         }
         // One preferred request; the legacy path retains the bounded cross-host retry budget.
-        for (host in listOf(PlayRetryPlan.hosts.first())) {
+        for (host in PlayRetryPlan.hosts) {
             if (mobileV5) {
-                val signed = MobilePlayback.videoTabRequest(id, identity.values, host, clock())
+                val signed = MobilePlayback.videoTabRequest(id, identity.values, host, clock(), identity.cookie)
                 val model = try {
                     modelFrom(fetchPlaybackModel(signed, transport, trace, PlaybackRequestTrace.Stage.GET))
                 } catch (empty: EmptyPlaybackResponseException) {
@@ -986,8 +986,11 @@ constructor(
                                 unsigned, transport, trace, PlaybackRequestTrace.Stage.GET,
                             )
                         )
-                    } catch (_: EmptyPlaybackResponseException) {
-                        throw empty
+                    } catch (next: EmptyPlaybackResponseException) {
+                        // 与官方一致：当前域名全部形态都空时，换下一个域名继续试。
+                        RequestScope.ensureActive()
+                        if (host == PlayRetryPlan.hosts.last()) throw empty
+                        null
                     }
                 }
                 if (model != null) return model
