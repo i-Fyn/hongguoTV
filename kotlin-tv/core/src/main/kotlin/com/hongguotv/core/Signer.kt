@@ -181,7 +181,8 @@ internal class Signer(
         return folded + le32(sumMd5(folded) or (if (mobileV5) 0x20 else 0))
     }
 
-    fun gorgon(query: String, body: ByteArray?, ts: Int, random: Int): String {
+    fun gorgon(query: String, body: ByteArray?, ts: Int, random: Int,
+               flags: ByteArray = byteArrayOf(0x40, 0x01)): String {
         val input =
             digest("MD5", query.toByteArray()).copyOf(4) +
                 (body?.let { digest("MD5", it).copyOf(4) } ?: ByteArray(4)) +
@@ -189,7 +190,7 @@ internal class Signer(
                 le32(67503104) +
                 be32(ts)
         val key =
-            intArrayOf(0x4a, 0x40, 0x16, (random shr 8) and 255, 0x47, 0x6c, 1, random and 255)
+            intArrayOf(0x4a, flags[0].toInt(), 0x16, (random shr 8) and 255, 0x47, 0x6c, flags[1].toInt(), random and 255)
         val s = IntArray(256) { it }
         var j = 0
         for (i in 0..255) {
@@ -211,7 +212,7 @@ internal class Signer(
             val reversed = Integer.reverse((next xor value) and 255) ushr 24
             out[i] = (reversed xor 20).inv().toByte()
         }
-        return (hex("8404") + byteArrayOf(random.toByte(), (random shr 8).toByte(), 0x40, 1) + out)
+        return (hex("8404") + byteArrayOf(random.toByte(), (random shr 8).toByte(), flags[0], flags[1]) + out)
             .hex()
     }
 
@@ -292,8 +293,9 @@ internal class Signer(
         return encoded.map { it.toByte() }.toByteArray()
     }
 
-    fun medusa(url: String, body: ByteArray?, ts: Int, identity: Map<String, String>? = null): String {
-        if (mobileV5) return medusaV5(url, body, ts, identity ?: device)
+    fun medusa(url: String, body: ByteArray?, ts: Int, identity: Map<String, String>? = null,
+               flags: ByteArray = V5Constants.flags): String {
+        if (mobileV5) return medusaV5(url, body, ts, identity ?: device, flags)
         val who = identity ?: device
         val bodyMd5 = body?.let { digest("MD5", it) } ?: ByteArray(16)
         val query = url.substringAfter('?').toByteArray()
@@ -377,7 +379,8 @@ internal class Signer(
         return (prefix + byteArrayOf(r.toByte(), (r shr 8).toByte(), 0, 1) + encrypted).base64()
     }
 
-    private fun medusaV5(url: String, body: ByteArray?, ts: Int, who: Map<String, String>): String {
+    private fun medusaV5(url: String, body: ByteArray?, ts: Int, who: Map<String, String>,
+                         flags: ByteArray = V5Constants.flags): String {
         val query = sm3(url.substringAfter('?').toByteArray(Charsets.UTF_8))
         val emptyMd5 = digest("MD5", ByteArray(0))
         val f13 = hashF13(query, body?.let { digest("MD5", it) } ?: emptyMd5, ts)
@@ -416,7 +419,7 @@ internal class Signer(
             f(1, V5Constants.magic), f(2, 5, "sint"), f(3, unsigned(v5Seed?.messageRand ?: rand()), "sint"),
             f(4, "8662"), f(5, deviceId), f(6, V5Constants.license),
             f(7, version), f(8, "v04.10.03-ml-android"), f(9, 0x040a0300, "sint"),
-            f(10, V5Constants.flags), f(12, ts, "sint"), f(13, f13), f(14, query.copyOf(6)),
+            f(10, flags), f(12, ts, "sint"), f(13, f13), f(14, query.copyOf(6)),
             f(15, nested), f(16, token), f(17, ts, "sint"), f(20, "none"),
             f(21, V5Constants.field21, "sint"), f(23, env),
             f(24, """{"cmr":16777216,"cmr2":16777216,"un_h":11,"vpn":0,"kd":0,"dyn":"","do":1,"tk":true}"""),
@@ -426,7 +429,7 @@ internal class Signer(
         val hash = sm3(key + le32(nonce) + key)
         val high = (nonce ushr 16) and 255
         val seed = le32((((high shl 11) or (nonce ushr 24)) xor (high ushr 5) xor high).inv())
-        val transformed = (V5Constants.flags + xmxor(message, hash)).reversedArray()
+        val transformed = (flags + xmxor(message, hash)).reversedArray()
         for (i in transformed.indices) transformed[i] =
             (transformed[i].u() xor seed[i.inv() and 3].u()).toByte()
         val check = 0x18000001 or ((query[0].u() and 63) shl 14) or ((f13[0].u() and 63) shl 8)
@@ -572,8 +575,8 @@ internal class Signer(
                 "X-Xs-From-Web" to "0",
                 "X-Khronos" to ts.toString(),
                 "X-Helios" to helios(ts),
-                "X-Medusa" to medusa(url, body, ts, values),
-                "X-Gorgon" to gorgon(query, body, ts, (random() * 65536).toInt()),
+                "X-Medusa" to medusa(url, body, ts, values, V5Constants.cleanFlags),
+                "X-Gorgon" to gorgon(query, body, ts, (random() * 65536).toInt(), byteArrayOf(0, 0)),
                 "X-Argus" to
                     SingleV5Signature.argus(
                         query, body, ts, values.getValue("device_id"),
@@ -608,7 +611,7 @@ internal class Signer(
                 "x-xs-from-web" to "0", "x-khronos" to ts.toString(),
                 "x-ladon" to be32(ts).base64(), "x-argus" to le32(ts).base64(),
                 "x-gorgon" to gorgon(query, body, ts, (random() * 65536).toInt()),
-                "x-helios" to helios(ts), "x-medusa" to medusa(url, body, ts, if (mobileV5) values else null),
+                "x-helios" to helios(ts), "x-medusa" to medusa(url, body, ts, if (mobileV5) values else null, V5Constants.cleanFlags),
             )
             if (mobileV5) headers.keys.retainAll(setOf("x-khronos", "x-helios", "x-medusa"))
             if (body != null) {
