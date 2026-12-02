@@ -132,7 +132,13 @@ internal object MobilePlayback {
     }
 
     /** 2026-12 官方单集播放模型（`video_model/v1`），当前主路径。 */
-    fun singleLadder(id: String, device: Map<String, String>, http: OkHttpClient, now: Long): StreamLadder {
+    fun singleLadder(
+        id: String,
+        device: Map<String, String>,
+        http: OkHttpClient,
+        now: Long,
+        trace: PlaybackRequestTrace = PlaybackRequestTrace(),
+    ): StreamLadder {
         require(id.matches(Regex("[0-9]{1,30}")))
         RequestScope.ensureActive()
         val payload =
@@ -157,6 +163,7 @@ internal object MobilePlayback {
         val transport = http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
         return RequestScope.execute(transport.newCall(request.build())) { response ->
             if (!response.isSuccessful) {
+                trace.response(PlaybackRequestTrace.Stage.SINGLE, PRIMARY_MODEL_HOST, response.code, null, response.protocol)
                 throw PlaybackSourceException(PlaybackSourceException.Reason.HTTP_REJECTED, response.code)
             }
             val body = response.body ?: throw PlaybackSourceException(PlaybackSourceException.Reason.INVALID_RESPONSE)
@@ -166,8 +173,13 @@ internal object MobilePlayback {
             val bytesRead = source.buffer.size
             if (bytesRead > limit) throw IOException("播放信息过大")
             val text = source.readUtf8()
+            trace.response(PlaybackRequestTrace.Stage.SINGLE, PRIMARY_MODEL_HOST, response.code, bytesRead.toInt(), response.protocol)
             if (text.isBlank()) {
-                if (!response.header("Retry-After").isNullOrBlank()) throw PlaybackServiceBackoffException()
+                trace.note("empty")
+                if (!response.header("Retry-After").isNullOrBlank()) {
+                    trace.note("backoff")
+                    throw PlaybackServiceBackoffException()
+                }
                 throw EmptyPlaybackResponseException("stage=single-v5").apply {
                     addSuppressed(PlaybackDiagnosticException("single-v5=${response.code}/${bytesRead}B"))
                 }
@@ -176,9 +188,15 @@ internal object MobilePlayback {
                 try {
                     JSONObject(text)
                 } catch (_: Exception) {
+                    trace.note("invalid")
                     throw PlaybackSourceException(PlaybackSourceException.Reason.INVALID_RESPONSE)
                 }
-            PlaybackModels.checkStatus(root)
+            try {
+                PlaybackModels.checkStatus(root)
+            } catch (rejected: PlaybackSourceException) {
+                trace.note("c${rejected.upstreamCode ?: "?"}")
+                throw rejected
+            }
             val data = root.optJSONObject("data")
                 ?: throw PlaybackSourceException(PlaybackSourceException.Reason.INVALID_RESPONSE)
             val model =
@@ -190,7 +208,10 @@ internal object MobilePlayback {
                     else -> throw PlaybackSourceException(PlaybackSourceException.Reason.INVALID_RESPONSE)
                 }
             val rows = PlaybackModels.renditions(model)
-            if (rows.isEmpty()) return@execute compatibleLadder(model, transport)
+            if (rows.isEmpty()) {
+                trace.note("compat")
+                return@execute compatibleLadder(model, transport, trace)
+            }
             StreamLadder(rows)
         }
     }
@@ -202,6 +223,7 @@ internal object MobilePlayback {
         signer: MobilePlaybackSigner,
         now: Long,
         host: String? = null,
+        trace: PlaybackRequestTrace = PlaybackRequestTrace(),
     ): StreamLadder {
         require(id.matches(Regex("[0-9]{1,30}")))
         RequestScope.ensureActive()
@@ -231,7 +253,10 @@ internal object MobilePlayback {
         request.post(bytes.toRequestBody("application/json; charset=utf-8".toMediaType()))
         val transport = http.newBuilder().cookieJar(CookieJar.NO_COOKIES).build()
         return RequestScope.execute(transport.newCall(request.build())) { response ->
-            if (!response.isSuccessful) throw PlaybackSourceException(PlaybackSourceException.Reason.HTTP_REJECTED, response.code)
+            if (!response.isSuccessful) {
+                trace.response(PlaybackRequestTrace.Stage.POST, origin, response.code, null, response.protocol)
+                throw PlaybackSourceException(PlaybackSourceException.Reason.HTTP_REJECTED, response.code)
+            }
             val body = response.body ?: throw PlaybackSourceException(PlaybackSourceException.Reason.INVALID_RESPONSE)
             val limit = 2 * 1024 * 1024L
             if (body.contentLength() > limit) throw IOException("播放信息过大")
@@ -240,23 +265,37 @@ internal object MobilePlayback {
             val bytesRead = source.buffer.size
             if (bytesRead > limit) throw IOException("播放信息过大")
             val text = source.readUtf8()
+            trace.response(PlaybackRequestTrace.Stage.POST, origin, response.code, bytesRead.toInt(), response.protocol)
             if (text.isBlank()) {
-                if (!response.header("Retry-After").isNullOrBlank()) throw PlaybackServiceBackoffException()
+                trace.note("empty")
+                if (!response.header("Retry-After").isNullOrBlank()) {
+                    trace.note("backoff")
+                    throw PlaybackServiceBackoffException()
+                }
                 throw EmptyPlaybackResponseException("stage=mobile-model").apply {
                     addSuppressed(PlaybackDiagnosticException("mobile-model=${response.code}/${bytesRead}B"))
                 }
             }
             val root = try { JSONObject(text) } catch (_: Exception) {
+                trace.note("invalid")
                 throw PlaybackSourceException(PlaybackSourceException.Reason.INVALID_RESPONSE)
             }
-            PlaybackModels.checkStatus(root)
+            try {
+                PlaybackModels.checkStatus(root)
+            } catch (rejected: PlaybackSourceException) {
+                trace.note("c${rejected.upstreamCode ?: "?"}")
+                throw rejected
+            }
             val data = root.optJSONObject("data")
                 ?: throw PlaybackSourceException(PlaybackSourceException.Reason.INVALID_RESPONSE)
             val entries = data.optJSONObject("1004") ?: data
             val model = PlaybackModels.objectValue(entries.optJSONObject(id)?.opt("video_model"))
                 ?: throw PlaybackSourceException(PlaybackSourceException.Reason.NO_PLAYABLE_SOURCE)
             val rows = PlaybackModels.renditions(model)
-            if (rows.isEmpty() && currentApp) return@execute compatibleLadder(model, transport)
+            if (rows.isEmpty() && currentApp) {
+                trace.note("compat")
+                return@execute compatibleLadder(model, transport, trace)
+            }
             if (rows.isEmpty()) throw PlaybackSourceException(PlaybackSourceException.Reason.NO_PLAYABLE_SOURCE)
             StreamLadder(rows)
         }
@@ -265,11 +304,15 @@ internal object MobilePlayback {
     /** App-provided VOD codec negotiation; no website or account headers.
      * 与官方 App 一致：先取原备用模型（保留 key_seed），再按 codec 协商；每步都合并模型。
      */
-    private fun compatibleLadder(model: JSONObject, transport: OkHttpClient): StreamLadder {
+    private fun compatibleLadder(
+        model: JSONObject,
+        transport: OkHttpClient,
+        trace: PlaybackRequestTrace = PlaybackRequestTrace(),
+    ): StreamLadder {
         val endpoint = PlaybackModels.fallback(model)
             ?: throw PlaybackSourceException(PlaybackSourceException.Reason.NO_PLAYABLE_SOURCE)
         var current: JSONObject? = null
-        fun fetch(params: List<Pair<String, String>>): JSONObject {
+        fun fetch(params: List<Pair<String, String>>, stage: PlaybackRequestTrace.Stage): JSONObject {
             RequestScope.ensureActive()
             val url =
                 endpoint.toHttpUrl().newBuilder().apply {
@@ -279,15 +322,26 @@ internal object MobilePlayback {
                 .header("User-Agent", VendorConstants.VIDEO_UA)
                 .header("Accept", "application/json").get().build()
             return RequestScope.execute(transport.newCall(request)) { response ->
-                if (!response.isSuccessful) throw PlaybackSourceException(PlaybackSourceException.Reason.HTTP_REJECTED, response.code)
+                if (!response.isSuccessful) {
+                    trace.response(stage, url.host, response.code, null, response.protocol)
+                    throw PlaybackSourceException(PlaybackSourceException.Reason.HTTP_REJECTED, response.code)
+                }
                 val source = response.body?.source()
                     ?: throw PlaybackSourceException(PlaybackSourceException.Reason.INVALID_RESPONSE)
                 source.request(2 * 1024 * 1024L + 1)
-                if (source.buffer.size > 2 * 1024 * 1024L) throw IOException("播放信息过大")
+                val bytesRead = source.buffer.size
+                if (bytesRead > 2 * 1024 * 1024L) throw IOException("播放信息过大")
+                trace.response(stage, url.host, response.code, bytesRead.toInt(), response.protocol)
                 val root = try { JSONObject(source.readUtf8()) } catch (_: Exception) {
+                    trace.note("invalid")
                     throw PlaybackSourceException(PlaybackSourceException.Reason.INVALID_RESPONSE)
                 }
-                PlaybackModels.checkStatus(root)
+                try {
+                    PlaybackModels.checkStatus(root)
+                } catch (rejected: PlaybackSourceException) {
+                    trace.note("c${rejected.upstreamCode ?: "?"}")
+                    throw rejected
+                }
                 root.optJSONObject("video_info")?.optJSONObject("data")
                     ?: root.optJSONObject("data")
                     ?: throw PlaybackSourceException(PlaybackSourceException.Reason.INVALID_RESPONSE)
@@ -297,14 +351,15 @@ internal object MobilePlayback {
             JSONObject(base?.toString() ?: "{}").apply {
                 extra.keys().forEach { put(it, extra.get(it)) }
             }
-        current = fetch(emptyList())
+        current = fetch(emptyList(), PlaybackRequestTrace.Stage.COMPAT_SHORT)
         renditions(merged(model, current)).takeIf { it.isNotEmpty() }?.let { return StreamLadder(it) }
         for (params in listOf(listOf("codec_type" to "1"), listOf("codec_type" to "0", "force_codec" to "h264"))) {
-            val other = fetch(params)
+            val other = fetch(params, PlaybackRequestTrace.Stage.COMPAT_MULTI)
             val candidate = merged(current, other)
             renditions(candidate).takeIf { it.isNotEmpty() }?.let { return StreamLadder(it) }
             current = candidate
         }
+        trace.note("no-source")
         throw PlaybackSourceException(PlaybackSourceException.Reason.NO_PLAYABLE_SOURCE)
     }
 

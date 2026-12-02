@@ -1077,21 +1077,31 @@ constructor(
             val profile = if (speculative) playbackSession.existing()
                 ?: throw IOException("播放设备尚未就绪") else playbackSession.profile(http)
             // 单集 v5 模型是官方当前主路径；不可用时回退旧的 multi_video_model 流程。
+            val singleTrace = PlaybackRequestTrace()
             var singleProblem: IOException? = null
             try {
-                val single = MobilePlayback.singleLadder(id, profile.values, http, clock())
+                val single = MobilePlayback.singleLadder(id, profile.values, http, clock(), singleTrace)
                 profile.recordPlayablePrimaryModel()
+                PlaybackDiagnostics.emit("ok stage=single-v5 ${singleTrace.summary()}")
                 return@withDeadline single
             } catch (problem: IOException) {
                 singleProblem = problem
             } catch (problem: RuntimeException) {
                 singleProblem = IOException("单集播放模型不可用", problem)
             }
+            val mobileTrace = PlaybackRequestTrace()
             try {
-                MobilePlayback.ladder(id, profile.values, http, MobilePlayback.signer, clock())
-                    .also { profile.recordPlayablePrimaryModel() }
+                val mobile = MobilePlayback.ladder(
+                    id, profile.values, http, MobilePlayback.signer, clock(), trace = mobileTrace,
+                )
+                profile.recordPlayablePrimaryModel()
+                PlaybackDiagnostics.emit("ok stage=mobile-model ${mobileTrace.summary()}")
+                mobile
             } catch (empty: EmptyPlaybackResponseException) {
-                singleProblem?.let(empty::addSuppressed)
+                singleProblem?.let { problem ->
+                    problem.addSuppressed(PlaybackDiagnosticException("single-v5 ${singleTrace.summary()}"))
+                    empty.addSuppressed(problem)
+                }
                 profile.recordEmptyPrimaryModel(clock())
                 if (speculative) throw empty
                 RequestScope.ensureActive()
@@ -1121,14 +1131,21 @@ constructor(
                     throw empty
                 }
                 val rows = PlaybackModels.renditions(model)
-                if (rows.isNotEmpty()) return@withDeadline StreamLadder(rows)
+                if (rows.isNotEmpty()) {
+                    PlaybackDiagnostics.emit("ok stage=video-tab ${trace.summary()}")
+                    return@withDeadline StreamLadder(rows)
+                }
 
                 // The tab model can contain only bytevc2. The mobile model on the same host can supply HEVC.
                 val alternateHost = PlayRetryPlan.host(0)
                 try {
-                    MobilePlayback.ladder(
+                    val alternateTrace = PlaybackRequestTrace()
+                    val alternate = MobilePlayback.ladder(
                         id, profile.values, http, MobilePlayback.signer, clock(), host = alternateHost,
+                        trace = alternateTrace,
                     )
+                    PlaybackDiagnostics.emit("ok stage=video-tab-alternate ${alternateTrace.summary()}")
+                    alternate
                 } catch (alternate: IOException) {
                     RequestScope.ensureActive()
                     alternate.addSuppressed(empty)

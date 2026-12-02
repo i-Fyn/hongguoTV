@@ -634,6 +634,8 @@ class MainActivity : Activity() {
         setContentView(root)
         CodecCapabilities.init(this)
         CodecCapabilities.logDeviceCapabilities()
+        // 播放链路结构化日志：成功时输出最终阶段（single-v5/mobile-model/video-tab）与状态码轨迹。
+        com.hongguotv.core.PlaybackDiagnostics.sink = { android.util.Log.i("HGPlayback", it) }
         cloudAccount =
             AccountController(this) { remote ->
                 openDetail(remote.series, true, cloudProgress = remote)
@@ -4157,6 +4159,7 @@ class MainActivity : Activity() {
         waitForEmptyPlaybackModels = hasEmptyPlaybackModels(problem)
         lastPlaybackFailure = playbackFailureSummary(problem)
         lastPlaybackDetail = diagnosticDetail(problem)
+        android.util.Log.w("HGPlayback", "failure=$lastPlaybackFailure detail=${lastPlaybackDetail.orEmpty()}")
         retryPosition = currentPosition().coerceAtLeast(0)
         retryAutoplay = requestedAutoplay && !sleepStopped
         saveProgress()

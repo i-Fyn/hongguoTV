@@ -11,11 +11,29 @@ import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okio.Buffer
 import org.json.JSONObject
+import org.junit.After
 import org.junit.Assert.*
+import org.junit.Before
 import org.junit.Test
 
 class MobilePlaybackTest {
     private val device = mapOf("device_id" to "123456", "iid" to "654321", "cdid" to "test-device")
+    private val events = mutableListOf<String>()
+
+    @Before fun captureStageEvents() {
+        events.clear()
+        PlaybackDiagnostics.sink = { events += it }
+    }
+
+    @After fun clearStageEvents() {
+        PlaybackDiagnostics.sink = null
+    }
+
+    /** 单集 v5 成功响应：data.video_model 直接带可用档位。 */
+    private fun singleModel(url: String = "https://example.org/single"): String =
+        JSONObject().put("code", 0).put("data", JSONObject().put("video_model",
+            JSONObject("""{"video_list":[{"video_meta":{"codec_type":"h264","vwidth":720,"vheight":1280},"main_url":"$url"}]}""")
+        )).toString()
     private fun model(
         id: String = "123",
         typed: Boolean = false,
@@ -333,6 +351,43 @@ class MobilePlaybackTest {
         assertEquals(listOf("POST", "POST", "POST", "POST"), requests.map { it.method })
     }
 
+    @Test fun singleV5SuccessSkipsAllFallbacksAndReportsItsStage() {
+        val requests = mutableListOf<Request>()
+        val repository = repositoryWithModels(mobile = "", single = singleModel(), requests = requests)
+
+        val ladder = repository.streamLadderWithCompatibility("123")
+        assertEquals("https://example.org/single", ladder.renditions.single().url)
+        assertEquals(listOf("POST"), requests.map { it.method })
+        assertEquals("/novel/player/video_model/v1/", requests.single().url.encodedPath)
+        assertTrue(events.toString(), events.single().startsWith("ok stage=single-v5 "))
+        assertTrue(events.single(), events.single().contains("S:") && events.single().contains("200/"))
+    }
+
+    @Test fun emptySingleV5FallsBackToMobileModelAndReportsThatStage() {
+        val requests = mutableListOf<Request>()
+        val repository = repositoryWithModels(mobile = model(), single = "", requests = requests)
+
+        assertEquals(720, repository.streamLadderWithCompatibility("123").renditions.single().quality)
+        assertEquals(listOf("POST", "POST"), requests.map { it.method })
+        assertTrue(events.toString(), events.any { it.startsWith("ok stage=mobile-model ") && it.contains("P:") })
+    }
+
+    @Test fun allEmptyDiagnosticsCarrySingleAndTabStageTraces() {
+        val requests = mutableListOf<Request>()
+        val repository = repositoryWithModels(mobile = "", tab = "", single = "", requests = requests)
+
+        val error = assertThrows(EmptyPlaybackResponseException::class.java) {
+            repository.streamLadderWithCompatibility("123")
+        }
+        assertEquals("stage=mobile-model", error.detail)
+        val primary = error.suppressed.filterIsInstance<EmptyPlaybackResponseException>().single()
+        val single = primary.suppressed.filterIsInstance<EmptyPlaybackResponseException>().single()
+        val singleDetails = single.suppressed.filterIsInstance<PlaybackDiagnosticException>().map { it.detail }
+        assertTrue(singleDetails.toString(), singleDetails.any { it.startsWith("single-v5 S:") && it.contains("empty") })
+        val tabDetails = error.suppressed.filterIsInstance<PlaybackDiagnosticException>().map { it.detail }
+        assertTrue(tabDetails.toString(), tabDetails.any { it.startsWith("video-tab-empty ") && it.contains("G:") })
+    }
+
     private fun repositoryWithModels(
         mobile: String,
         tab: String = model(),
@@ -342,12 +397,14 @@ class MobilePlaybackTest {
         clock: () -> Long = System::currentTimeMillis,
         tabFailure: IOException? = null,
         alternateMobile: String? = null,
+        single: String? = null,
     ): ContentRepository {
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             requests += request
             if (request.method == "GET" && tabFailure != null) throw tabFailure
             val body = when {
+                request.url.encodedPath == "/novel/player/video_model/v1/" -> single ?: mobile
                 request.method == "GET" -> tab
                 request.url.host == "api5-normal-sinfonlineb.fqnovel.com" ->
                     checkNotNull(alternateMobile) { "Unexpected alternate mobile model request" }

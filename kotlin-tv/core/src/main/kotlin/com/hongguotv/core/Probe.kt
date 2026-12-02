@@ -5,6 +5,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.OkHttpClient
 
 fun main(args: Array<String>) {
+    PlaybackDiagnostics.sink = { println("stage-trace $it") }
     val repository = if (args.contains("--http1")) ContentRepository(http = OkHttpClient.Builder()
         .protocols(listOf(okhttp3.Protocol.HTTP_1_1)).build()) else ContentRepository()
     if (args.contains("--issue61")) {
@@ -99,6 +100,8 @@ fun main(args: Array<String>) {
         val at = args.indexOf("--verify-playback")
         val seriesId = args.getOrNull(at + 1) ?: error("用法: --verify-playback <seriesId> [count]")
         val count = args.getOrNull(at + 2)?.toIntOrNull()?.coerceIn(1, 5) ?: 2
+        var passed = 0
+        val failed = mutableListOf<String>()
         try {
             val detail = repository.detail(seriesId)
             println("verify title=${detail.series.title}; episodes=${detail.episodes.size}")
@@ -111,8 +114,10 @@ fun main(args: Array<String>) {
                     val tail = remote.read((remote.total - 65536).coerceAtLeast(0), minOf(remote.total, 65536).toInt())
                     check(first.size > 8 && String(first, 4, 4) == "ftyp" && tail.isNotEmpty())
                     println("verify episode=${index + 1}; quality=${stream.quality}; mediaBytes=${remote.total}; head=${first.size}; tail=${tail.size}; mp4=true")
+                    passed++
                 }
                 } catch (e: Exception) {
+                    failed += "episode=${index + 1} ${e.javaClass.simpleName}: ${e.message?.take(120)}"
                     println("verify episode=${index + 1} failed=${e.javaClass.simpleName}")
                     fun dump(t: Throwable, depth: Int = 1) {
                         if (depth > 3) return
@@ -124,6 +129,8 @@ fun main(args: Array<String>) {
                     dump(e)
                 }
             }
+            println("verify summary pass=$passed fail=${failed.size}")
+            failed.forEach { println("verify failed $it") }
         } finally { repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown() }
         return
     }
