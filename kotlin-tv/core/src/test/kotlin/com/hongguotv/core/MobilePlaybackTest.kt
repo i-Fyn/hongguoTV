@@ -52,6 +52,7 @@ class MobilePlaybackTest {
             val request = chain.request()
             requests++
             val payload = if (requests == 1) {
+                // The signed mobile model answers first, but only offers bytevc2.
                 assertEquals("api5-normal-sinfonlinea.fqnovel.com", request.url.host)
                 assertEquals("74332", request.url.queryParameter("version_code"))
                 assertEquals("local-test-only", request.header("X-Medusa"))
@@ -61,8 +62,9 @@ class MobilePlaybackTest {
                 assertEquals(1, body.getJSONObject("biz_param").getInt("device_level"))
                 apiModel.toString()
             } else {
+                // Then the raw fallback_api is fetched without any signing or cookie headers.
                 assertEquals("vas.example.org", request.url.host)
-                assertEquals("1", request.url.queryParameter("codec_type"))
+                assertEquals("/video/fplay", request.url.encodedPath)
                 assertNull(request.header("X-Medusa"))
                 assertNull(request.header("Cookie"))
                 """{"video_info":{"data":{"video_list":{"video_1":{"codec_type":"h265","vwidth":1920,"vheight":1080,"main_url":"https://example.org/cdn.mp4"}}}}}"""
@@ -147,14 +149,14 @@ class MobilePlaybackTest {
         val rendition = repository.streamLadderWithCompatibility("123").renditions.single()
         assertEquals("https://example.org/video", rendition.url)
         assertEquals(720, rendition.quality)
-        assertEquals(listOf("POST", "GET"), requests.map { it.method })
-        assertEquals("123", requests[1].url.queryParameter("video_id"))
+        assertEquals(listOf("POST", "POST", "GET"), requests.map { it.method })
+        assertEquals("123", requests[2].url.queryParameter("video_id"))
         for (parameter in listOf("iid", "device_id", "cdid")) {
-            assertEquals(requests[0].url.queryParameter(parameter), requests[1].url.queryParameter(parameter))
+            assertEquals(requests[1].url.queryParameter(parameter), requests[2].url.queryParameter(parameter))
         }
-        val recovery = requests[1]
+        val recovery = requests[2]
         for (parameter in listOf("version_name", "version_code", "channel", "device_type", "os_version")) {
-            assertEquals(requests[0].url.queryParameter(parameter), recovery.url.queryParameter(parameter))
+            assertEquals(requests[1].url.queryParameter(parameter), recovery.url.queryParameter(parameter))
         }
         // The previous fallback passed all response fixtures while still emitting v3 signatures.
         val ts = recovery.header("x-khronos")!!.toInt()
@@ -188,7 +190,7 @@ class MobilePlaybackTest {
         assertThrows(IOException::class.java) {
             scope.run { repo.streamLadderWithCompatibility("123", onPrimaryEmpty = scope::cancel) }
         }
-        assertEquals(listOf("POST"), requests.map { it.method })
+        assertEquals(listOf("POST", "POST"), requests.map { it.method })
     }
 
     @Test fun bothEmptyModelsRetainResponseDiagnosticsForRecovery() {
@@ -202,14 +204,15 @@ class MobilePlaybackTest {
         assertTrue(error.allPlaybackModelsEmpty)
         assertEquals("stage=mobile-model", error.detail)
         val primary = error.suppressed.filterIsInstance<EmptyPlaybackResponseException>().single()
-        assertEquals("mobile-model=200/0B", (primary.suppressed.single() as PlaybackDiagnosticException).detail)
+        assertEquals("mobile-model=200/0B", primary.suppressed.filterIsInstance<PlaybackDiagnosticException>().single().detail)
+        assertEquals("stage=single-v5", primary.suppressed.filterIsInstance<EmptyPlaybackResponseException>().single().detail)
         val tab = error.suppressed.filterIsInstance<PlaybackDiagnosticException>().single()
         assertTrue(tab.detail.startsWith("video-tab-empty ") && tab.detail.contains("200/0B"))
-        // 签名 GET 空响应后，再用同一身份发一次无签名 GET 才放弃。
-        assertEquals(listOf("POST", "GET", "GET"), requests.map { it.method })
-        assertNotNull(requests[1].header("x-medusa"))
-        assertNull(requests[2].header("x-medusa"))
-        assertNull(requests[2].header("x-khronos"))
+        // 单集 v5 与多集模型都空后，签名 GET 空响应，再用同一身份发一次无签名 GET 才放弃。
+        assertEquals(listOf("POST", "POST", "GET", "GET"), requests.map { it.method })
+        assertNotNull(requests[2].header("x-medusa"))
+        assertNull(requests[3].header("x-medusa"))
+        assertNull(requests[3].header("x-khronos"))
     }
 
     @Test fun emptyPrimaryDefersBackgroundWorkAcrossRepositoriesUntilRecoveryOrExpiry() {
@@ -247,10 +250,10 @@ class MobilePlaybackTest {
         val primary = error.suppressed.filterIsInstance<EmptyPlaybackResponseException>().single()
         assertFalse(primary.allPlaybackModelsEmpty)
         assertEquals("stage=mobile-model", primary.detail)
-        assertEquals("mobile-model=200/0B", (primary.suppressed.single() as PlaybackDiagnosticException).detail)
+        assertEquals("mobile-model=200/0B", primary.suppressed.filterIsInstance<PlaybackDiagnosticException>().single().detail)
         val tab = error.suppressed.filterIsInstance<PlaybackDiagnosticException>().single()
         assertTrue(tab.detail.startsWith("video-tab ") && tab.detail.endsWith("=timeout"))
-        assertEquals(listOf("POST", "GET"), requests.map { it.method })
+        assertEquals(listOf("POST", "POST", "GET"), requests.map { it.method })
     }
 
     @Test fun tabFallbackDoesNotSelectAnotherEpisode() {
@@ -262,7 +265,7 @@ class MobilePlaybackTest {
         }
         assertEquals("stage=mobile-model", error.detail)
         assertFalse(error.allPlaybackModelsEmpty)
-        assertEquals(listOf("POST", "GET"), requests.map { it.method })
+        assertEquals(listOf("POST", "POST", "GET"), requests.map { it.method })
     }
 
     @Test fun bytevc2OnlyTabModelUsesAlternateMobileHostWithTheSameIdentity() {
@@ -279,12 +282,13 @@ class MobilePlaybackTest {
         assertEquals(
             listOf(
                 "POST" to "api5-normal-sinfonlinea.fqnovel.com",
+                "POST" to "api5-normal-sinfonlinea.fqnovel.com",
                 "GET" to "api5-normal-sinfonlineb.fqnovel.com",
                 "POST" to "api5-normal-sinfonlineb.fqnovel.com",
             ),
             requests.map { it.method to it.url.host },
         )
-        assertEquals(requests[0].url.encodedPath, requests[2].url.encodedPath)
+        assertEquals(requests[1].url.encodedPath, requests[3].url.encodedPath)
         for (parameter in listOf("iid", "device_id", "cdid")) {
             assertEquals(listOf(requests[0].url.queryParameter(parameter)), requests.map { it.url.queryParameter(parameter) }.distinct())
         }
@@ -307,7 +311,7 @@ class MobilePlaybackTest {
         assertTrue(error.suppressed.filterIsInstance<PlaybackDiagnosticException>().any {
             it.detail.startsWith("video-tab-no-compatible-source ") && it.detail.endsWith("alternate-model=b")
         })
-        assertEquals(listOf("POST", "GET", "POST"), requests.map { it.method })
+        assertEquals(listOf("POST", "POST", "GET", "POST"), requests.map { it.method })
     }
 
     @Test fun healthyModelAndUpstreamBackoffDoNotUseTab() {
@@ -318,7 +322,7 @@ class MobilePlaybackTest {
         assertThrows(PlaybackServiceBackoffException::class.java) {
             busy.streamLadderWithCompatibility("123")
         }
-        assertEquals(listOf("POST", "POST"), requests.map { it.method })
+        assertEquals(listOf("POST", "POST", "POST", "POST"), requests.map { it.method })
     }
 
     private fun repositoryWithModels(

@@ -548,6 +548,44 @@ internal class Signer(
         error("无法生成请求签名")
     }
 
+    /** 2026-12 单集播放模型（`video_model/v1`）：medusa v5 之上再叠加真实 Argus/Ladon/Gorgon。 */
+    fun signSingleV5(
+        base: String,
+        values: Map<String, String>,
+        body: ByteArray,
+        now: Long = clock(),
+    ): Request {
+        val ts = (now / 1000).toInt()
+        for (offset in 0..1023) {
+            val ticket = now + offset
+            val query = encode(values + ("_rticket" to ticket.toString()))
+            if (branch(query, body, ts) != 0) continue
+            val url = "$base?$query"
+            val nonce = ByteArray(11).also { java.security.SecureRandom().nextBytes(it) }
+            val headers = linkedMapOf(
+                "User-Agent" to VendorConstants.SINGLE_UA,
+                "Accept" to "application/json",
+                "Content-Type" to "application/json; charset=utf-8",
+                "Content-Encoding" to "gzip",
+                "x-ss-stub" to digest("MD5", body).hex().uppercase(),
+                "X-Ss-Req-Ticket" to ticket.toString(),
+                "X-Xs-From-Web" to "0",
+                "X-Khronos" to ts.toString(),
+                "X-Helios" to helios(ts),
+                "X-Medusa" to medusa(url, body, ts, values),
+                "X-Gorgon" to gorgon(query, body, ts, (random() * 65536).toInt()),
+                "X-Argus" to
+                    SingleV5Signature.argus(
+                        query, body, ts, values.getValue("device_id"),
+                        values["iid"].orEmpty(), values["version_name"] ?: "7.4.3.32", rand(),
+                    ),
+                "X-Ladon" to SingleV5Signature.ladon(ts, nonce.copyOfRange(2, 6)),
+            )
+            return Request(url, headers, body)
+        }
+        error("无法生成单集播放签名")
+    }
+
     /** Playback uses the registered profile, no legacy ts query parameter, and branch 0.
      * Keep the existing branch-0 signing algorithm for deterministic compatibility.
      */

@@ -26,6 +26,15 @@ fun main(args: Array<String>) {
                             }
                         } catch (e: Exception) {
                             println("episode=$id; error=${e.javaClass.simpleName}; message=${e.message?.replace(Regex("https?://[^\\s]+"), "[url]")}")
+                            fun dump(t: Throwable, depth: Int = 1) {
+                                if (depth > 4) return
+                                t.suppressed.forEach {
+                                    val detail = (it as? PlaybackDiagnosticException)?.detail ?: it.message
+                                    println("  ${"  ".repeat(depth)}- ${it.javaClass.simpleName}: ${detail?.take(800)}")
+                                    dump(it, depth + 1)
+                                }
+                            }
+                            dump(e)
                         }
                     }
                 }
@@ -94,13 +103,25 @@ fun main(args: Array<String>) {
             val detail = repository.detail(seriesId)
             println("verify title=${detail.series.title}; episodes=${detail.episodes.size}")
             detail.episodes.take(count).forEachIndexed { index, id ->
-                val stream = repository.stream(id, 720)
+                try {
+                val stream = repository.streamLadderWithCompatibility(id).select(720)!!.toStreamInfo()
                 RemoteVideo(repository.http, stream).use { remote ->
                     remote.prepare()
                     val first = remote.read(0, minOf(remote.total, 1024 * 1024).toInt())
                     val tail = remote.read((remote.total - 65536).coerceAtLeast(0), minOf(remote.total, 65536).toInt())
                     check(first.size > 8 && String(first, 4, 4) == "ftyp" && tail.isNotEmpty())
                     println("verify episode=${index + 1}; quality=${stream.quality}; mediaBytes=${remote.total}; head=${first.size}; tail=${tail.size}; mp4=true")
+                }
+                } catch (e: Exception) {
+                    println("verify episode=${index + 1} failed=${e.javaClass.simpleName}")
+                    fun dump(t: Throwable, depth: Int = 1) {
+                        if (depth > 3) return
+                        t.suppressed.forEach {
+                            println("  ${"  ".repeat(depth)}- ${it.javaClass.simpleName}: ${((it as? PlaybackDiagnosticException)?.detail ?: it.message)?.take(800)}")
+                            dump(it, depth + 1)
+                        }
+                    }
+                    dump(e)
                 }
             }
         } finally { repository.http.connectionPool.evictAll(); repository.http.dispatcher.executorService.shutdown() }

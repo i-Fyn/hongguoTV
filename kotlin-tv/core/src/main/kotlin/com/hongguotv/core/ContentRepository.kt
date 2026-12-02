@@ -1073,10 +1073,22 @@ constructor(
         RequestScope.withDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(if (speculative) 2 else 8)) {
             val profile = if (speculative) playbackSession.existing()
                 ?: throw IOException("播放设备尚未就绪") else playbackSession.profile(http)
+            // 单集 v5 模型是官方当前主路径；不可用时回退旧的 multi_video_model 流程。
+            var singleProblem: IOException? = null
+            try {
+                val single = MobilePlayback.singleLadder(id, profile.values, http, clock())
+                profile.recordPlayablePrimaryModel()
+                return@withDeadline single
+            } catch (problem: IOException) {
+                singleProblem = problem
+            } catch (problem: RuntimeException) {
+                singleProblem = IOException("单集播放模型不可用", problem)
+            }
             try {
                 MobilePlayback.ladder(id, profile.values, http, MobilePlayback.signer, clock())
                     .also { profile.recordPlayablePrimaryModel() }
             } catch (empty: EmptyPlaybackResponseException) {
+                singleProblem?.let(empty::addSuppressed)
                 profile.recordEmptyPrimaryModel(clock())
                 if (speculative) throw empty
                 RequestScope.ensureActive()

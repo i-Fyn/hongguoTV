@@ -581,7 +581,8 @@ class PlaybackQueueTest {
             ShadowLooper.idleMainLooper()
 
             assertTrue(unfinished.isCancelled)
-            assertEquals(1, metadataRequests.get())
+            // 单集 v5 与旧多集模型各尝试一次后失败，不会重复抓取详情等其他元数据。
+            assertEquals(2, metadataRequests.get())
             assertFalse(slot.complete(ticket, key, opened))
             assertThrows(java.io.IOException::class.java) { opened.video.read(0, 1) }
         }
